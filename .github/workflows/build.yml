@@ -20,7 +20,7 @@ on:
     inputs:
       minors:
         description: "Minor versions (JSON list)"
-        default: '["8.1","8.2","8.3","8.4","8.5","8.6"]'
+        default: '["8.1","8.2","8.3","8.4","8.5"]'
       os:
         description: "Platforms to build (linux, macos or both)"
         default: "linux,macos"
@@ -52,7 +52,7 @@ jobs:
         run: |
           gh release view builds --json assets --jq '.assets[].name' > published.txt 2>/dev/null || : > published.txt
           python3 scripts/plan.py \
-            '${{ github.event.inputs.minors || '["8.1","8.2","8.3","8.4","8.5","8.6"]' }}' \
+            '${{ github.event.inputs.minors || '["8.1","8.2","8.3","8.4","8.5"]' }}' \
             '${{ github.event.inputs.os || 'linux,macos' }}' \
             '${{ github.event.inputs.force || 'false' }}' \
             published.txt > plan.json
@@ -79,6 +79,9 @@ jobs:
       GITHUB_TOKEN: ${{ github.token }}
       # Linux: link glibc (not fully static musl) so PHP can load xdebug.so.
       SPC_LIBC: ${{ matrix.os == 'linux' && 'glibc' || '' }}
+      # PHP 8.6 is not in the default list: static-php-cli cannot build it yet
+      # (its cli_checks_80.patch no longer applies). Try it by hand with
+      # minors=["8.6"] once static-php-cli supports it, then add it back.
       # Xdebug 3.5 supports PHP 8.2 – 8.5: 8.1 (end of life) builds without it,
       # and so does 8.6 until a stable Xdebug supports it (3.6 is in alpha).
       XDEBUG_EXT: ${{ matrix.minor != '8.1' && matrix.minor != '8.6' && ',xdebug' || '' }}
