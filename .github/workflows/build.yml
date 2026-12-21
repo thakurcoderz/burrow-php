@@ -79,13 +79,9 @@ jobs:
       GITHUB_TOKEN: ${{ github.token }}
       # Linux: link glibc (not fully static musl) so PHP can load xdebug.so.
       SPC_LIBC: ${{ matrix.os == 'linux' && 'glibc' || '' }}
-      # PHP 8.6 is not in the default list: static-php-cli cannot build it yet
-      # (its cli_checks_80.patch no longer applies). Try it by hand with
-      # minors=["8.6"] once static-php-cli supports it, then add it back.
-      # Xdebug 3.5 supports PHP 8.2 – 8.5: 8.1 (end of life) builds without it,
-      # and so does 8.6 until a stable Xdebug supports it (3.6 is in alpha).
-      XDEBUG_EXT: ${{ matrix.minor != '8.1' && matrix.minor != '8.6' && ',xdebug' || '' }}
-      XDEBUG_SHARED: ${{ matrix.minor != '8.1' && matrix.minor != '8.6' && '--build-shared=xdebug' || '' }}
+      # Xdebug 3.5 needs PHP 8.2+; 8.1 (end of life) builds without it.
+      XDEBUG_EXT: ${{ matrix.minor != '8.1' && ',xdebug' || '' }}
+      XDEBUG_SHARED: ${{ matrix.minor != '8.1' && '--build-shared=xdebug' || '' }}
     steps:
       - uses: actions/checkout@v7
 
