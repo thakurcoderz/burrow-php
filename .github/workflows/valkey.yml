@@ -21,7 +21,7 @@ jobs:
       V: ${{ github.event.inputs.version }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Source
         run: |
           curl -fsSL -o src.tgz "https://github.com/valkey-io/valkey/archive/refs/tags/$V.tar.gz"

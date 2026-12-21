@@ -46,7 +46,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: What php.net has that the release lacks
         id: plan
         run: |
@@ -87,7 +87,7 @@ jobs:
       XDEBUG_EXT: ${{ matrix.minor != '8.1' && matrix.minor != '8.6' && ',xdebug' || '' }}
       XDEBUG_SHARED: ${{ matrix.minor != '8.1' && matrix.minor != '8.6' && '--build-shared=xdebug' || '' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Get static-php-cli
         run: |
@@ -133,7 +133,7 @@ jobs:
           fi
           (cd out && for f in *.tar.gz; do shasum -a 256 "$f" > "$f.sha256"; done; cat *.sha256)
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: php-${{ matrix.version }}-${{ matrix.os }}-${{ matrix.arch }}
           path: out/*
@@ -145,8 +145,8 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: new
           merge-multiple: true
