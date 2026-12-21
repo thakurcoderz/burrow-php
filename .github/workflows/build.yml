@@ -5,10 +5,17 @@ name: Build PHP
 # php.net, and publishes the tarballs to the rolling `builds` release with
 # an index.json (name, size, sha256) that Burrow reads.
 #
-# Runs weekly (new PHP patches), and by hand: Actions → Build PHP → Run.
+# Runs hourly so security releases ship within about an hour of php.net:
+# the `plan` job only asks php.net and the release what is missing, and
+# nothing else starts when everything is published. Also by hand:
+# Actions → Build PHP → Run.
+#
+# The PHP source static-php-cli downloads is checked against the SHA-256
+# php.net publishes for it (static-php-cli does not check it, and falls back
+# to its own mirror when php.net is unreachable).
 on:
   schedule:
-    - cron: "23 3 * * 1"
+    - cron: "17 * * * *"
   workflow_dispatch:
     inputs:
       minors:
@@ -24,83 +31,96 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: build-php
   cancel-in-progress: false
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: What php.net has that the release lacks
+        id: plan
+        run: |
+          gh release view builds --json assets --jq '.assets[].name' > published.txt 2>/dev/null || : > published.txt
+          python3 scripts/plan.py \
+            '${{ github.event.inputs.minors || '["8.1","8.2","8.3","8.4","8.5"]' }}' \
+            '${{ github.event.inputs.os || 'linux,macos' }}' \
+            '${{ github.event.inputs.force || 'false' }}' \
+            published.txt > plan.json
+          jq -r .summary plan.json | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "matrix=$(jq -c '{include: .include}' plan.json)" >> "$GITHUB_OUTPUT"
+          echo "count=$(jq '.include | length' plan.json)" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: plan
+    if: needs.plan.outputs.count != '0'
+    name: build (${{ matrix.version }}, ${{ matrix.os }}-${{ matrix.arch }})
     strategy:
       fail-fast: false
-      matrix:
-        minor: ${{ fromJSON(github.event.inputs.minors || '["8.1","8.2","8.3","8.4","8.5"]') }}
-        target:
-          # Ubuntu 22.04 (glibc 2.35): the oldest system Burrow supports.
-          - { runner: ubuntu-22.04, os: linux, arch: x86_64 }
-          - { runner: ubuntu-22.04-arm, os: linux, arch: aarch64 }
-          - { runner: macos-latest, os: macos, arch: aarch64 }
-    runs-on: ${{ matrix.target.runner }}
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     env:
-      ARCH: ${{ matrix.target.arch }}
-      PLATFORM: ${{ matrix.target.os }}-${{ matrix.target.arch }}
+      ARCH: ${{ matrix.arch }}
+      PLATFORM: ${{ matrix.os }}-${{ matrix.arch }}
+      PHP_VERSION: ${{ matrix.version }}
+      PHP_SHA256: ${{ matrix.sha256 }}
       GH_TOKEN: ${{ github.token }}
       # static-php-cli reads this for GitHub API calls (avoids 403 rate limits).
       GITHUB_TOKEN: ${{ github.token }}
       # Linux: link glibc (not fully static musl) so PHP can load xdebug.so.
-      SPC_LIBC: ${{ matrix.target.os == 'linux' && 'glibc' || '' }}
+      SPC_LIBC: ${{ matrix.os == 'linux' && 'glibc' || '' }}
       # Xdebug 3.5 needs PHP 8.2+; 8.1 (end of life) builds without it.
       XDEBUG_EXT: ${{ matrix.minor != '8.1' && ',xdebug' || '' }}
       XDEBUG_SHARED: ${{ matrix.minor != '8.1' && '--build-shared=xdebug' || '' }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Newest patch release of PHP ${{ matrix.minor }}
-        id: v
-        run: |
-          v=$(curl -fsSL "https://www.php.net/releases/?json&version=${{ matrix.minor }}" | jq -r .version)
-          [[ "$v" == ${{ matrix.minor }}.* ]] || { echo "::error::no release for ${{ matrix.minor }}: $v"; exit 1; }
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-          cli="php-$v-cli-$PLATFORM.tar.gz"
-          if [[ ",${{ github.event.inputs.os || 'linux,macos' }}," != *",${{ matrix.target.os }},"* ]]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "not building ${{ matrix.target.os }} this run"
-            exit 0
-          fi
-          if [ "${{ github.event.inputs.force }}" != "true" ] && gh release view builds --json assets --jq '.assets[].name' 2>/dev/null | grep -qx "$cli"; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "$cli is already published"
-          fi
-
       - name: Get static-php-cli
-        if: steps.v.outputs.skip != 'true'
         run: |
           curl -fsSL -o spc.tgz "https://dl.static-php.dev/static-php-cli/spc-bin/nightly/spc-$PLATFORM.tar.gz"
           tar xzf spc.tgz && chmod +x spc && ./spc --version
 
       - name: Download sources
-        if: steps.v.outputs.skip != 'true'
         # macOS builds every library from source: the prebuilt SQLite lacks
         # SQLITE_ENABLE_COLUMN_METADATA, which the sqlite3 extension needs.
         run: |
           prebuilt="--prefer-pre-built"
-          [ "${{ matrix.target.os }}" = macos ] && prebuilt=""
-          ./spc download --with-php=${{ steps.v.outputs.version }} --for-extensions="$(cat extensions.txt)$XDEBUG_EXT" $prebuilt --retry=3
+          [ "${{ matrix.os }}" = macos ] && prebuilt=""
+          ./spc download --with-php="$PHP_VERSION" --for-extensions="$(cat extensions.txt)$XDEBUG_EXT" $prebuilt --retry=3
+
+      - name: Verify PHP source against php.net
+        run: |
+          f="downloads/php-$PHP_VERSION.tar.xz"
+          if [ ! -f "$f" ]; then
+            echo "::error::static-php-cli did not save $f"; ls -la downloads; exit 1
+          fi
+          got=$(shasum -a 256 "$f" | cut -d' ' -f1)
+          if [ "$got" != "$PHP_SHA256" ]; then
+            echo "::error::$f: SHA-256 $got, php.net publishes $PHP_SHA256"; exit 1
+          fi
+          echo "$f matches php.net ($PHP_SHA256)"
 
       - name: Build
-        if: steps.v.outputs.skip != 'true'
         run: |
           ./spc doctor --auto-fix
           ./spc build "$(cat extensions.txt)" --build-cli --build-fpm $XDEBUG_SHARED
 
       - name: Check
-        if: steps.v.outputs.skip != 'true'
         run: scripts/check.sh buildroot/bin
 
       - name: Package
-        if: steps.v.outputs.skip != 'true'
         run: |
-          v=${{ steps.v.outputs.version }}
+          v=$PHP_VERSION
           mkdir out
           tar -C buildroot/bin -czf "out/php-$v-cli-$PLATFORM.tar.gz" php
           tar -C buildroot/bin -czf "out/php-$v-fpm-$PLATFORM.tar.gz" php-fpm
@@ -110,14 +130,13 @@ jobs:
           (cd out && for f in *.tar.gz; do shasum -a 256 "$f" > "$f.sha256"; done; cat *.sha256)
 
       - uses: actions/upload-artifact@v4
-        if: steps.v.outputs.skip != 'true'
         with:
-          name: php-${{ steps.v.outputs.version }}-${{ matrix.target.os }}-${{ matrix.target.arch }}
+          name: php-${{ matrix.version }}-${{ matrix.os }}-${{ matrix.arch }}
           path: out/*
 
   publish:
-    needs: build
-    if: always()
+    needs: [plan, build]
+    if: always() && needs.plan.outputs.count != '0'
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -140,3 +159,24 @@ jobs:
           python3 scripts/index.py sums assets.json > index.json
           echo "$(jq length index.json) files"
           gh release upload builds index.json --clobber
+
+  # A failed build is retried on the next hourly run; keep one open issue so
+  # a security release that will not build does not go unnoticed.
+  report:
+    needs: [plan, build]
+    if: always() && needs.build.result == 'failure'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open or update the issue
+        run: |
+          title="PHP builds failing"
+          n=$(gh issue list -R "$REPO" --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
+          if [ -n "$n" ]; then
+            gh issue comment "$n" -R "$REPO" --body "Still failing: $RUN_URL"
+          else
+            gh issue create -R "$REPO" --title "$title" --body "Some builds failed; they are retried hourly. $RUN_URL"
+          fi

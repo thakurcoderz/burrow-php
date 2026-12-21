@@ -13,8 +13,13 @@ Files are in the [`builds` release](../../releases/tag/builds), with
 `index.json` listing each file's size and SHA-256. Burrow downloads from there
 by default and checks every file against `index.json`.
 
-The workflow runs weekly to pick up new PHP patch releases, and can be run by
-hand from the Actions tab (optionally for some versions, or forcing a rebuild).
+The workflow checks php.net every hour and builds any patch release that isn't
+published yet, so security fixes ship within about an hour of php.net. When
+nothing is new, only a short planning job runs. Before building, it checks the
+PHP source tarball against the SHA-256 that php.net publishes for it. A failed
+build is retried on the next hourly run, and the workflow keeps a
+"PHP builds failing" issue open until it succeeds. You can also run it by hand
+from the Actions tab, for some versions only or to force a rebuild.
 
 ## Valkey for macOS
 
