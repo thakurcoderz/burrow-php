@@ -1,30 +1,94 @@
 name: Build Valkey (macOS)
 
 # Valkey publishes Linux builds but none for macOS, so Burrow builds it here,
-# the same version as on Linux, on an Apple Silicon runner. TLS is off so the
-# binaries need nothing beyond the system libraries (no Homebrew). Published
-# to the `valkey` release with a .sha256 file; Burrow pins that checksum.
+# on an Apple Silicon runner, following the same release line as on Linux.
+# TLS is off so the binaries need nothing beyond the system libraries (no
+# Homebrew). Published to the `valkey` release with a .sha256 file; Burrow
+# pins that checksum.
+#
+# Runs hourly so a new patch release ships within about an hour: the `plan`
+# job only asks GitHub what is newest and what the release already has, and
+# nothing else starts when it is all published. Also by hand:
+# Actions → Build Valkey (macOS) → Run.
+#
+# The source tarball is checked against the SHA-256 the Valkey project
+# publishes in valkey-io/valkey-hashes before anything is built.
 on:
+  schedule:
+    - cron: "41 * * * *"
   workflow_dispatch:
     inputs:
-      version:
-        description: "Valkey version"
-        default: "9.1.3"
+      line:
+        description: "Release line to follow (X.Y), or an exact version (X.Y.Z)"
+        default: "9.1"
+      force:
+        description: "Rebuild even if already published"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+  issues: write
+
+concurrency:
+  group: build-valkey
+  cancel-in-progress: false
 
 jobs:
-  macos:
-    runs-on: macos-latest
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      sha256: ${{ steps.plan.outputs.sha256 }}
+      build: ${{ steps.plan.outputs.build }}
     env:
-      V: ${{ github.event.inputs.version }}
       GH_TOKEN: ${{ github.token }}
+      LINE: ${{ github.event.inputs.line || '9.1' }}
+      FORCE: ${{ github.event.inputs.force || 'false' }}
+    steps:
+      - name: Newest release on the line, and whether it is published
+        id: plan
+        run: |
+          set -euo pipefail
+          if [[ "$LINE" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            v="$LINE"
+          else
+            [[ "$LINE" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "::error::'$LINE' is not X.Y or X.Y.Z"; exit 1; }
+            v=$(gh api --paginate repos/valkey-io/valkey/releases --jq '.[] | select(.draft|not) | select(.prerelease|not) | .tag_name' \
+              | grep -E "^${LINE//./\\.}\.[0-9]+$" | sort -V | tail -n1 || true)
+            [ -n "$v" ] || { echo "::error::no release on the $LINE line"; exit 1; }
+          fi
+          # The checksum the Valkey project publishes for this source tarball.
+          sha=$(curl -fsSL https://raw.githubusercontent.com/valkey-io/valkey-hashes/main/README \
+            | awk -v f="valkey-$v.tar.gz" '$1=="hash" && $2==f && $3=="sha256" {print $4}')
+          [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::valkey-hashes has no SHA-256 for valkey-$v.tar.gz"; exit 1; }
+          asset="valkey-$v-macos-aarch64.tar.gz"
+          gh release view valkey -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > published.txt 2>/dev/null || : > published.txt
+          if [ "$FORCE" != true ] && grep -qx "$asset" published.txt; then
+            build=false; echo "Valkey $v: published" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            build=true; echo "Build Valkey $v for macOS (sha256 $sha)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          { echo "version=$v"; echo "sha256=$sha"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+
+  macos:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      V: ${{ needs.plan.outputs.version }}
+      SHA256: ${{ needs.plan.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v7
-      - name: Source
+      - name: Source (checked against the Valkey project's SHA-256)
         run: |
-          curl -fsSL -o src.tgz "https://github.com/valkey-io/valkey/archive/refs/tags/$V.tar.gz"
+          curl -fsSL --retry 3 -o src.tgz "https://github.com/valkey-io/valkey/archive/refs/tags/$V.tar.gz"
+          got=$(shasum -a 256 src.tgz | cut -d' ' -f1)
+          if [ "$got" != "$SHA256" ]; then
+            echo "::error::valkey-$V.tar.gz: SHA-256 $got, valkey-hashes publishes $SHA256"; exit 1
+          fi
+          echo "src.tgz matches valkey-hashes ($SHA256)"
           tar xzf src.tgz
       - name: Build
         run: make -C "valkey-$V" -j"$(sysctl -n hw.ncpu)" BUILD_TLS=no USE_SYSTEMD=no
@@ -48,12 +112,50 @@ jobs:
         run: |
           d="valkey-$V-macos-aarch64"
           "$d/bin/valkey-server" --version
+          "$d/bin/valkey-server" --version | grep -q "v=$V"
           "$d/bin/valkey-server" --port 26399 --save "" --daemonize yes --pidfile "$PWD/v.pid"
           sleep 1
           test "$("$d/bin/valkey-cli" -p 26399 ping)" = PONG
           "$d/bin/valkey-cli" -p 26399 shutdown nosave || true
-      - name: Publish
+      - uses: actions/upload-artifact@v7
+        with:
+          name: valkey-${{ needs.plan.outputs.version }}-macos-aarch64
+          path: valkey-${{ needs.plan.outputs.version }}-macos-aarch64.tar.gz*
+
+  publish:
+    needs: [plan, macos]
+    if: needs.macos.result == 'success'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: new
+          merge-multiple: true
+      - name: Upload
         run: |
-          gh release view valkey >/dev/null 2>&1 || gh release create valkey --title "Valkey (macOS)" \
+          gh release view valkey -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create valkey -R "$GITHUB_REPOSITORY" --title "Valkey (macOS)" \
             --notes "Valkey built from source for macOS (Apple Silicon); Valkey has no official macOS builds. TLS off, system libraries only."
-          gh release upload valkey "valkey-$V-macos-aarch64.tar.gz" "valkey-$V-macos-aarch64.tar.gz.sha256" --clobber
+          gh release upload valkey new/* -R "$GITHUB_REPOSITORY" --clobber
+
+  # A failed build is retried on the next hourly run; keep one open issue so
+  # a release that will not build does not go unnoticed.
+  report:
+    needs: [plan, macos]
+    if: always() && (needs.plan.result == 'failure' || needs.macos.result == 'failure')
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Open or update the issue
+        run: |
+          title="Valkey (macOS) build failing"
+          n=$(gh issue list -R "$REPO" --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
+          if [ -n "$n" ]; then
+            gh issue comment "$n" -R "$REPO" --body "Still failing: $RUN_URL"
+          else
+            gh issue create -R "$REPO" --title "$title" --body "The Valkey macOS build failed; it is retried hourly. $RUN_URL"
+          fi

@@ -26,4 +26,7 @@ from the Actions tab, for some versions only or to force a rebuild.
 Valkey has no official macOS builds, so the **Build Valkey (macOS)** workflow
 compiles it from source (TLS off, system libraries only, checked with `otool`
 and a start + `PING`) and publishes it to the [`valkey` release](../../releases/tag/valkey).
-Burrow pins the SHA-256 in its service catalog.
+It runs hourly and builds the newest release on the 9.1 line when the release
+lacks it, after checking the source against the SHA-256 in `valkey-io/valkey-hashes`.
+A failed build is retried hourly and keeps a "Valkey (macOS) build failing" issue
+open. Burrow pins the SHA-256 in its service catalog.
