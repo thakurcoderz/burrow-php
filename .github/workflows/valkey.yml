@@ -138,6 +138,25 @@ jobs:
           gh release view valkey -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create valkey -R "$GITHUB_REPOSITORY" --title "Valkey (macOS)" \
             --notes "Valkey built from source for macOS (Apple Silicon); Valkey has no official macOS builds. TLS off, system libraries only."
           gh release upload valkey new/* -R "$GITHUB_REPOSITORY" --clobber
+      # Burrow pins a Valkey version and checksum for Linux and macOS in its
+      # service catalog (private repo), so a new patch needs a manual bump.
+      # Open one issue per version as the reminder.
+      - name: Remind to bump Burrow's pin
+        env:
+          V: ${{ needs.plan.outputs.version }}
+        run: |
+          title="Valkey $V is out: bump Burrow's pin"
+          n=$(gh issue list -R "$GITHUB_REPOSITORY" --state all --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
+          [ -z "$n" ] || { echo "issue #$n already exists"; exit 0; }
+          mac_sha=$(cut -d' ' -f1 new/valkey-$V-macos-aarch64.tar.gz.sha256)
+          gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "Valkey $V is built for macOS and published to the \`valkey\` release.
+
+          In Burrow's \`crates/burrow-services/src/catalog.rs\`, update the Redis (Valkey) entries:
+
+          - macOS: version \`$V\`, URL \`https://github.com/$GITHUB_REPOSITORY/releases/download/valkey/valkey-$V-macos-aarch64.tar.gz\`, sha256 \`$mac_sha\`
+          - Linux: version \`$V\`, URL \`https://download.valkey.io/releases/valkey-$V-noble-x86_64.tar.gz\` (and the aarch64 build); take the sha256 from the download.
+
+          Release notes: https://github.com/valkey-io/valkey/releases/tag/$V"
 
   # A failed build is retried on the next hourly run; keep one open issue so
   # a release that will not build does not go unnoticed.
